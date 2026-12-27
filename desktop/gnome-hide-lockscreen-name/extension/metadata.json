@@ -1,0 +1,7 @@
+{
+  "uuid": "hide-lockscreen-name@local",
+  "name": "Hide Lock Screen Name",
+  "description": "Hides the user name under the avatar on the lock screen.",
+  "session-modes": ["unlock-dialog"],
+  "shell-version": ["46"]
+}

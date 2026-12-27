@@ -1,0 +1,4 @@
+# Only build instructions may enter the daemon's build context.
+*
+!Dockerfile
+!.dockerignore

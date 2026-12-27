@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Mở Warp Terminal tại thư mục đang chọn (hoặc thư mục hiện tại trong Nautilus)
+set -euo pipefail
+
+# Nếu right-click vào 1 folder -> dùng folder đó
+if [ -n "${1:-}" ] && [ -d "$1" ]; then
+    DIR="$(realpath -- "$1")"
+else
+    # URI parsing avoids interpreting backslashes or query delimiters as shell text.
+    DIR="$(python3 -I - "${NAUTILUS_SCRIPT_CURRENT_URI:-}" <<'PY'
+import sys
+from urllib.parse import unquote, urlsplit
+uri = urlsplit(sys.argv[1])
+if uri.scheme == "file" and uri.netloc in ("", "localhost"):
+    print(unquote(uri.path))
+PY
+)"
+    [ -d "$DIR" ] || DIR="$PWD"
+fi
+
+cd "$DIR" || exit 1
+
+if pgrep -x warp >/dev/null 2>&1 || pgrep -x warp-terminal >/dev/null 2>&1; then
+    # Warp đang chạy -> dùng deep link để mở tab/cửa sổ mới đúng thư mục
+    URI="$(python3 -I - "$DIR" <<'PY'
+import sys
+from urllib.parse import urlencode
+print("warp://action/new_window?" + urlencode({"path": sys.argv[1]}))
+PY
+)"
+    setsid warp-terminal "$URI" >/dev/null 2>&1 &
+else
+    setsid warp-terminal >/dev/null 2>&1 &
+fi

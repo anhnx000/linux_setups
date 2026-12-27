@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+# notify-push: send one alert to the desktop and to every phone channel set in the config.
+# Usage: notify-push [-n|-d] [-u low|normal|critical] [-t tag] TITLE [BODY]
+#   -n  phone only, no desktop popup (for callers that already show one)
+#   -d  desktop popup only (e.g. while the network is down)
+#   -u  urgency (default normal); critical maps to ntfy priority 5 and a loud Telegram message
+#   -t  ntfy tag/emoji short code, e.g. warning, key (optional)
+# Config: ${SYSTEM_ALERTS_CONFIG:-~/.config/system-alerts/config}, KEY=VALUE lines:
+#   NTFY_URL=https://ntfy.sh   NTFY_TOPIC=<random-topic>   NTFY_TOKEN=<optional access token>
+#   TELEGRAM_BOT_TOKEN=<bot token>   TELEGRAM_CHAT_ID=<chat id>
+#   DESKTOP=1   (0 to skip notify-send)
+# NOTIFY_DRY_RUN=1 prints what would be sent instead of sending.
+# Exit: 0 at least one phone channel delivered (or dry run), 1 all configured channels failed,
+#       2 usage, 3 no phone channel configured (desktop popup only).
+set -uo pipefail
+
+CONFIG=${SYSTEM_ALERTS_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/system-alerts/config}
+TELEGRAM_API=${TELEGRAM_API:-https://api.telegram.org}
+
+usage() { sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+
+urgency=normal tag= no_desktop=0 desktop_only=0
+while getopts 'ndu:t:h' opt; do
+  case $opt in
+    n) no_desktop=1 ;;
+    d) desktop_only=1 ;;
+    u) urgency=$OPTARG ;;
+    t) tag=$OPTARG ;;
+    *) usage ;;
+  esac
+done
+shift $((OPTIND - 1))
+[[ $# -ge 1 && -n $1 ]] || usage
+case $urgency in low|normal|critical) ;; *) echo "notify-push: bad urgency '$urgency'" >&2; exit 2 ;; esac
+title=$1 body=${2:-}
+
+# Read KEY=VALUE without sourcing: the file holds tokens, never execute it.
+declare -A cfg=()
+if [[ -r $CONFIG ]]; then
+  while IFS= read -r line || [[ -n $line ]]; do
+    [[ $line =~ ^[[:space:]]*([A-Z_][A-Z0-9_]*)=(.*)$ ]] || continue
+    key=${BASH_REMATCH[1]} val=${BASH_REMATCH[2]}
+    val=${val%$'\r'}
+    [[ $val =~ ^\"(.*)\"$ || $val =~ ^\'(.*)\'$ ]] && val=${BASH_REMATCH[1]}
+    cfg[$key]=$val
+  done <"$CONFIG"
+fi
+get() { local v=${cfg[$1]:-}; printf '%s' "${v:-${2:-}}"; }
+
+dry=${NOTIFY_DRY_RUN:-0}
+tried=0 ok=0
+log() { printf 'notify-push: %s\n' "$*" >&2; }
+
+# curl reads URL and secret headers from stdin (-K -) so tokens never show in `ps`.
+curl_cfg() { curl --silent --show-error --fail --max-time 15 --proto '=https,http' -K - "$@"; }
+q() { local s=${1//\\/\\\\}; printf '"%s"' "${s//\"/\\\"}"; }
+
+send_desktop() {
+  [[ $no_desktop == 0 && $(get DESKTOP 1) == 1 ]] || return 0
+  command -v notify-send >/dev/null || return 0
+  [[ -n ${DBUS_SESSION_BUS_ADDRESS:-} || -S /run/user/$UID/bus ]] || return 0
+  if [[ $dry == 1 ]]; then echo "[desktop/$urgency] $title — $body"; return 0; fi
+  DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/$UID/bus} \
+    notify-send --app-name="System alerts" --urgency="$urgency" --icon=dialog-warning -- "$title" "$body" \
+    || log "desktop notification failed"
+}
+
+send_ntfy() {
+  local topic url token prio json
+  topic=$(get NTFY_TOPIC); [[ -n $topic ]] || return 0
+  url=$(get NTFY_URL https://ntfy.sh); url=${url%/}
+  token=$(get NTFY_TOKEN)
+  case $urgency in low) prio=2 ;; normal) prio=3 ;; critical) prio=5 ;; esac
+  # JSON publish keeps non-ASCII titles intact (HTTP headers would mangle them).
+  json=$(TOPIC=$topic TITLE=$title BODY=$body PRIO=$prio TAG=$tag python3 -I -c '
+import json, os
+m = {"topic": os.environ["TOPIC"], "title": os.environ["TITLE"],
+     "message": os.environ["BODY"] or os.environ["TITLE"], "priority": int(os.environ["PRIO"])}
+if os.environ["TAG"]: m["tags"] = [os.environ["TAG"]]
+print(json.dumps(m, ensure_ascii=False))') || { log "ntfy: cannot build JSON"; tried=$((tried + 1)); return; }
+  tried=$((tried + 1))
+  if [[ $dry == 1 ]]; then echo "[ntfy $url] $json"; ok=$((ok + 1)); return; fi
+  if {
+       echo "url = $(q "$url")"
+       if [[ -n $token ]]; then echo "header = $(q "Authorization: Bearer $token")"; fi
+     } | curl_cfg -H 'Content-Type: application/json' --data-binary "$json" -o /dev/null; then
+    ok=$((ok + 1))
+  else
+    log "ntfy delivery failed"
+  fi
+}
+
+send_telegram() {
+  local token chat text silent=false
+  token=$(get TELEGRAM_BOT_TOKEN); chat=$(get TELEGRAM_CHAT_ID)
+  [[ -n $token && -n $chat ]] || return 0
+  text=$title; [[ -n $body ]] && text+=$'\n'"$body"
+  [[ $urgency == low ]] && silent=true
+  tried=$((tried + 1))
+  if [[ $dry == 1 ]]; then echo "[telegram chat $chat silent=$silent] $text"; ok=$((ok + 1)); return; fi
+  if echo "url = $(q "$TELEGRAM_API/bot$token/sendMessage")" \
+     | curl_cfg --data-urlencode "chat_id=$chat" --data-urlencode "text=$text" \
+                --data-urlencode "disable_notification=$silent" -o /dev/null; then
+    ok=$((ok + 1))
+  else
+    log "telegram delivery failed"
+  fi
+}
+
+send_desktop
+(( desktop_only )) && exit 0
+send_ntfy
+send_telegram
+
+if (( tried > 0 && ok == 0 )); then exit 1; fi
+if (( tried == 0 )) && [[ $dry != 1 ]]; then
+  log "no phone channel configured in $CONFIG (desktop only)"; exit 3
+fi
+exit 0

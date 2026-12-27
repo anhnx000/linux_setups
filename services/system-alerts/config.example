@@ -1,0 +1,37 @@
+# ~/.config/system-alerts/config  (chmod 600: holds tokens)
+# KEY=VALUE, one per line. The file is parsed, never sourced.
+
+# --- Phone channels: set one or both; leave empty for desktop only ---
+# ntfy: install the ntfy app, subscribe to the same topic. On ntfy.sh anyone who
+# knows the topic can read it, so use a long random name or a token-protected server.
+NTFY_URL=https://ntfy.sh
+NTFY_TOPIC=
+NTFY_TOKEN=
+
+# Telegram: create a bot with @BotFather, send it one message, then read chat.id from
+# https://api.telegram.org/bot<token>/getUpdates
+TELEGRAM_BOT_TOKEN=
+TELEGRAM_CHAT_ID=
+
+# Name shown in alerts. Set it when the hostname should not leave the machine.
+HOST_LABEL=
+
+# Desktop popup through notify-send (1 on, 0 off)
+DESKTOP=1
+
+# --- resource-watch limits (percent; 0 disables one) ---
+CPU_LIMIT=90
+RAM_LIMIT=90
+GPU_LIMIT=90
+GPU_MEM_LIMIT=90
+CONSECUTIVE=3
+COOLDOWN_MIN=30
+SAMPLE_SEC=5
+RECOVERY_NOTICE=1
+
+# --- network watch: log outages; digest = one phone message a day, instant = push on every outage ---
+NET_WATCH=1
+NET_REPORT=digest
+NET_DIGEST_AT=08:45
+NET_CHECK_URL=
+NET_CONSECUTIVE=2

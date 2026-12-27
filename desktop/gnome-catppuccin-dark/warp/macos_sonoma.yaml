@@ -1,0 +1,26 @@
+# macOS Sonoma dark for Warp: Apple dark-mode system colours (systemRed, systemBlue, ...).
+name: macOS Sonoma
+accent: '#0a84ff'
+cursor: '#0a84ff'
+background: '#1e1e1e'
+foreground: '#e5e5e5'
+details: darker
+terminal_colors:
+  normal:
+    black: '#3a3a3c'
+    red: '#ff453a'
+    green: '#32d74b'
+    yellow: '#ffd60a'
+    blue: '#0a84ff'
+    magenta: '#bf5af2'
+    cyan: '#64d2ff'
+    white: '#d1d1d6'
+  bright:
+    black: '#636366'
+    red: '#ff6961'
+    green: '#30db5b'
+    yellow: '#ffd426'
+    blue: '#409cff'
+    magenta: '#da8fff'
+    cyan: '#70d7ff'
+    white: '#ffffff'

@@ -1,0 +1,227 @@
+#!/usr/bin/env bash
+# resource-watch: one sample of CPU, RAM and NVIDIA GPU load; alert through notify-push
+# when a value stays at or above its limit for CONSECUTIVE runs. Meant for a 1-minute systemd timer.
+# Config (same file as notify-push, all optional):
+#   CPU_LIMIT=90 RAM_LIMIT=90 GPU_LIMIT=90 GPU_MEM_LIMIT=90   (percent; 0 or empty disables one)
+#   CONSECUTIVE=3        runs in a row above the limit before alerting
+#   COOLDOWN_MIN=30      minutes before the same metric alerts again
+#   SAMPLE_SEC=5         CPU sampling window
+#   RECOVERY_NOTICE=1    send a quiet "back to normal" after an alert
+#   HOST_LABEL=laptop    name shown in alerts instead of the hostname
+#   NET_WATCH=1          also watch the network and log every outage (nothing reaches the phone offline)
+#   NET_REPORT=digest    digest: one phone message a day at NET_DIGEST_AT (also when none);
+#                        instant: desktop popup on drop, phone push when the network is back
+#   NET_DIGEST_AT=08:45  local time of the daily digest
+#   NET_CHECK_URL=       URL probed for connectivity (default: NTFY_URL, else a generate_204 check)
+#   NET_CONSECUTIVE=2    failed runs in a row before the network counts as down
+# Env: SYSTEM_ALERTS_CONFIG, SYSTEM_ALERTS_STATE (state dir), NOTIFY_PUSH (sender path).
+set -uo pipefail
+
+CONFIG=${SYSTEM_ALERTS_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/system-alerts/config}
+STATE=${SYSTEM_ALERTS_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/system-alerts}
+NOTIFY_PUSH=${NOTIFY_PUSH:-$(dirname "$(readlink -f "$0")")/notify-push}
+
+declare -A cfg=()
+if [[ -r $CONFIG ]]; then
+  while IFS= read -r line || [[ -n $line ]]; do
+    [[ $line =~ ^[[:space:]]*([A-Z_][A-Z0-9_]*)=([^#]*) ]] || continue
+    key=${BASH_REMATCH[1]} val=${BASH_REMATCH[2]}
+    val=${val#"${val%%[![:space:]]*}"}; val=${val%"${val##*[![:space:]]}"}
+    [[ $val =~ ^\"(.*)\"$ || $val =~ ^\'(.*)\'$ ]] && val=${BASH_REMATCH[1]}
+    cfg[$key]=$val
+  done <"$CONFIG"
+fi
+num() { local v=${cfg[$1]:-$2}; [[ $v =~ ^[0-9]+$ ]] && echo "$v" || echo "$2"; }
+
+CPU_LIMIT=$(num CPU_LIMIT 90) RAM_LIMIT=$(num RAM_LIMIT 90)
+GPU_LIMIT=$(num GPU_LIMIT 90) GPU_MEM_LIMIT=$(num GPU_MEM_LIMIT 90)
+CONSECUTIVE=$(num CONSECUTIVE 3) COOLDOWN_MIN=$(num COOLDOWN_MIN 30)
+SAMPLE_SEC=$(num SAMPLE_SEC 5) RECOVERY_NOTICE=$(num RECOVERY_NOTICE 1)
+NET_WATCH=$(num NET_WATCH 1) NET_CONSECUTIVE=$(num NET_CONSECUTIVE 2)
+(( CONSECUTIVE >= 1 )) || CONSECUTIVE=1
+(( NET_CONSECUTIVE >= 1 )) || NET_CONSECUTIVE=1
+(( SAMPLE_SEC >= 1 )) || SAMPLE_SEC=1
+
+mkdir -p "$STATE" && chmod 700 "$STATE"
+
+# --- samples (integer percent) ---------------------------------------------------------------
+cpu_pct() {
+  local a b
+  read -ra a < <(grep -m1 '^cpu ' /proc/stat)
+  sleep "$SAMPLE_SEC"
+  read -ra b < <(grep -m1 '^cpu ' /proc/stat)
+  # user nice system idle iowait irq softirq steal; idle = idle + iowait
+  local t1=0 t2=0 i
+  for i in 1 2 3 4 5 6 7 8; do t1=$((t1 + a[i])); t2=$((t2 + b[i])); done
+  local dt=$((t2 - t1)) di=$(( (b[4] + b[5]) - (a[4] + a[5]) ))
+  (( dt > 0 )) && echo $(( (100 * (dt - di) + dt / 2) / dt )) || echo 0
+}
+
+ram_pct() {
+  awk '/^MemTotal:/{t=$2} /^MemAvailable:/{a=$2} END{if(t>0) printf "%d\n", (100*(t-a)+t/2)/t; else print 0}' /proc/meminfo
+}
+
+# Max over GPUs: "util mem_pct name". Skips the query when every NVIDIA GPU is runtime-suspended,
+# so the watcher does not wake a laptop dGPU from D3cold every minute.
+gpu_sample() {
+  command -v nvidia-smi >/dev/null || return 1
+  local d awake=0 seen=0
+  for d in /sys/bus/pci/devices/*; do
+    [[ $(cat "$d/vendor" 2>/dev/null) == 0x10de && $(cat "$d/class" 2>/dev/null) == 0x03* ]] || continue
+    seen=1
+    [[ $(cat "$d/power/runtime_status" 2>/dev/null) == suspended ]] || awake=1
+  done
+  (( seen == 1 && awake == 0 )) && { echo "0 0 idle"; return 0; }
+  timeout 10 nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total,name \
+    --format=csv,noheader,nounits 2>/dev/null \
+  | awk -F', *' '$1 ~ /^[0-9]+$/ && $3 > 0 {m = int((100*$2 + $3/2)/$3);
+        if ($1 > bu) bu = $1; if (m > bm) bm = m; n = $4}
+      END {if (n == "") exit 1; printf "%d %d %s\n", bu, bm, n}'
+}
+
+top_cpu() {  # current %CPU (second top frame), not ps's lifetime average
+  top -b -n 2 -d 1 -w 512 -o %CPU 2>/dev/null \
+  | awk '/^top -/{f++} f==2 && $1 ~ /^[0-9]+$/ {printf "  %s (pid %s): %s%% CPU\n", $12, $1, $9; if (++n == 3) exit}'
+}
+
+top_ram() {
+  ps -eo pid=,rss=,comm= --sort=-rss | head -3 | awk '{printf "  %s (pid %s): %.1f GB\n", $3, $1, $2/1048576}'
+}
+
+gpu_procs() {
+  timeout 10 nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader,nounits 2>/dev/null \
+  | sort -t, -k3 -rn | head -3 | awk -F', *' '{n=$2; sub(/.*\//, "", n); printf "  %s (pid %s): %s MiB\n", n, $1, $3}'
+}
+
+# --- state machine per metric -------------------------------------------------------------------
+now=$(date +%s)
+alerts=() recovered=()
+
+check() {  # name value limit label
+  local name=$1 val=$2 limit=$3 label=$4 f="$STATE/$1" count=0 last=0 alerted=0
+  [[ -r $f ]] && read -r count last alerted <"$f"
+  count=${count:-0} last=${last:-0} alerted=${alerted:-0}
+  if (( limit > 0 && val >= limit )); then
+    count=$((count + 1))
+    if (( count >= CONSECUTIVE && now - last >= COOLDOWN_MIN * 60 )); then
+      alerts+=("$label $val% (ngưỡng $limit%, $count lần liền)")
+      last=$now alerted=1
+    fi
+  else
+    if (( alerted == 1 && RECOVERY_NOTICE == 1 )); then recovered+=("$label $val%"); fi
+    count=0 alerted=0
+  fi
+  printf '%s %s %s\n' "$count" "$last" "$alerted" >"$f.tmp" && mv -f "$f.tmp" "$f"
+}
+
+cpu=$(cpu_pct); ram=$(ram_pct)
+check cpu "$cpu" "$CPU_LIMIT" CPU
+check ram "$ram" "$RAM_LIMIT" RAM
+gpu_line=
+if (( GPU_LIMIT > 0 || GPU_MEM_LIMIT > 0 )) && gpu_line=$(gpu_sample); then
+  read -r gutil gmem gname <<<"$gpu_line"
+  check gpu "$gutil" "$GPU_LIMIT" GPU
+  check gpumem "$gmem" "$GPU_MEM_LIMIT" "VRAM"
+fi
+
+summary="CPU $cpu% · RAM $ram%${gpu_line:+ · GPU ${gutil}% · VRAM ${gmem}%}"
+[[ -t 1 || ${VERBOSE:-0} == 1 ]] && echo "$summary"
+
+host=${cfg[HOST_LABEL]:-$(hostname -s)}
+if (( ${#alerts[@]} )); then
+  body=$(printf '%s\n' "${alerts[@]}")
+  body+=$'\n'"$(date '+%H:%M') · $summary"$'\n'"Tốn CPU nhất:"$'\n'"$(top_cpu)"
+  [[ " ${alerts[*]} " == *RAM* ]] && body+=$'\n'"Tốn RAM nhất:"$'\n'"$(top_ram)"
+  if [[ " ${alerts[*]} " == *GPU* || " ${alerts[*]} " == *VRAM* ]] && [[ ${gname:-idle} != idle ]]; then
+    gp=$(gpu_procs); [[ -n $gp ]] && body+=$'\n'"GPU ($gname):"$'\n'"$gp"
+  fi
+  "$NOTIFY_PUSH" -u critical -t warning "$host sắp quá tải" "$body"
+fi
+if (( ${#recovered[@]} )); then
+  "$NOTIFY_PUSH" -u low -t white_check_mark "$host đã hết quá tải" \
+    "$(printf '%s\n' "${recovered[@]}")"$'\n'"$(date '+%H:%M') · $summary"
+fi
+
+# --- network --------------------------------------------------------------------------------------
+# State "fails first_fail down_since"; every outage is appended to net.log as "start end" (epoch).
+# NET_REPORT=digest (default): one phone message a day at NET_DIGEST_AT listing the outages of the
+# 24 hours before it, or that there were none. NET_REPORT=instant: desktop popup when the network drops
+# and a phone push when it is back. A message that fails to send waits in net.pending for the next run.
+net_up() {  # any HTTP answer counts; one retry absorbs a single dropped packet
+  curl -s -o /dev/null --head --max-time 6 "$1" && return 0
+  sleep 3; curl -s -o /dev/null --head --max-time 6 "$1"
+}
+dur_txt() {
+  local m=$(( ($1 + 30) / 60 ))
+  if (( m < 1 )); then echo "dưới 1 phút"
+  elif (( m < 60 )); then echo "$m phút"
+  else printf '%d giờ %02d phút\n' $((m / 60)) $((m % 60)); fi
+}
+send_pending() {  # sends net.pending (line 1 title, rest body); keeps it when no channel took it
+  local pending="$STATE/net.pending"
+  [[ -s $pending ]] || return 0
+  "$NOTIFY_PUSH" -n -u low -t globe_with_meridians "$(head -n1 "$pending")" "$(tail -n +2 "$pending")"
+  case $? in 0|3) rm -f "$pending" ;; esac
+}
+net_digest() {  # once a day after NET_DIGEST_AT; catches up on the first run after a missed time
+  local at=${cfg[NET_DIGEST_AT]:-08:45} last=0 due
+  [[ $at =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || at=08:45
+  due=$(date -d "today $at" +%s)
+  (( now >= due )) || return 0
+  [[ -r $STATE/net.digest ]] && read -r last <"$STATE/net.digest"
+  (( ${last:-0} >= due )) && return 0
+  # Fixed window: the 24 hours before today's NET_DIGEST_AT, whenever the message actually goes out.
+  local from=$((due - 86400)) to=$due lines n total
+  if [[ -r $STATE/net.log ]]; then
+    read -r n total < <(awk -v a="$from" -v b="$to" '$2 > a && $1 < b {n++; t += ($2 < b ? $2 : b) - ($1 > a ? $1 : a)}
+      END {print n + 0, t + 0}' "$STATE/net.log")
+    lines=$(awk -v a="$from" -v b="$to" '$2 > a && $1 < b' "$STATE/net.log" | tail -n 10 | while read -r s e; do
+      printf '%s → %s (%s)\n' "$(date -d "@$s" '+%d/%m %H:%M')" "$(date -d "@$e" '+%H:%M')" "$(dur_txt $((e - s)))"; done)
+  fi
+  local span="24 giờ từ $(date -d "@$from" '+%H:%M %d/%m') đến $(date -d "@$to" '+%H:%M %d/%m')"
+  if (( ${n:-0} > 0 )); then
+    { echo "$host: $n lần mất mạng, tổng $(dur_txt "$total")"
+      echo "$span:"
+      echo "$lines"
+      (( n > 10 )) && echo "(chỉ liệt kê 10 lần gần nhất)"
+    } >"$STATE/net.pending"
+  else
+    printf '%s\n%s\n' "$host: không mất mạng lần nào" "$span (chỉ tính lúc máy bật)." >"$STATE/net.pending"
+  fi
+  echo "$now" >"$STATE/net.digest"
+}
+net_watch() {
+  local url=${cfg[NET_CHECK_URL]:-} f="$STATE/net" fails=0 first=0 down=0 mode=${cfg[NET_REPORT]:-digest}
+  if [[ -z $url ]]; then
+    if [[ -n ${cfg[NTFY_TOPIC]:-} ]]; then url=${cfg[NTFY_URL]:-https://ntfy.sh}
+    else url=https://connectivitycheck.gstatic.com/generate_204; fi
+  fi
+  [[ -r $f ]] && read -r fails first down <"$f"
+  fails=${fails:-0} first=${first:-0} down=${down:-0}
+  if net_up "$url"; then
+    if (( down > 0 )); then
+      echo "$down $now" >>"$STATE/net.log"
+      if [[ $mode == instant ]]; then
+        local midnight n total
+        midnight=$(date -d 'today 00:00' +%s)
+        read -r n total < <(awk -v m="$midnight" '$2 >= m {n++; t += $2 - ($1 > m ? $1 : m)} END {print n + 0, t + 0}' "$STATE/net.log")
+        printf '%s\n%s\n%s\n' "$host có mạng lại" \
+          "Mất mạng từ $(date -d "@$down" '+%H:%M') đến $(date -d "@$now" '+%H:%M') ($(dur_txt $((now - down))))." \
+          "Hôm nay: $n lần, tổng $(dur_txt "$total")." >"$STATE/net.pending"
+      fi
+    fi
+    fails=0 first=0 down=0
+    [[ $mode == instant ]] || net_digest
+    send_pending
+  else
+    fails=$((fails + 1)); (( fails == 1 )) && first=$now
+    if (( fails >= NET_CONSECUTIVE && down == 0 )); then
+      down=$first
+      [[ $mode == instant ]] && "$NOTIFY_PUSH" -d -u normal "$host mất mạng" \
+        "Từ $(date -d "@$first" '+%H:%M'). Có mạng lại sẽ báo lên điện thoại kèm thời gian mất."
+    fi
+  fi
+  printf '%s %s %s\n' "$fails" "$first" "$down" >"$f.tmp" && mv -f "$f.tmp" "$f"
+}
+(( NET_WATCH == 1 )) && net_watch
+exit 0

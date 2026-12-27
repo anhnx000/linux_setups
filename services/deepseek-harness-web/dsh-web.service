@@ -1,0 +1,16 @@
+[Unit]
+Description=DeepSeek Harness Web (DSH) on 127.0.0.1:3080
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=%h/work/deepseek-harness
+# -u DISPLAY/-u WAYLAND_DISPLAY: ép directory-picker-auto chọn backend `browse`
+# (in-app browser) thay vì native dialog — native chỉ dùng được tại máy,
+# qua Cloudflare tunnel sẽ bị chặn/403 và không ai thấy dialog cả.
+ExecStart=/usr/bin/env -u DISPLAY -u WAYLAND_DISPLAY -u SSH_CONNECTION -u SSH_TTY %h/.nvm/versions/node/v24.19.0/bin/node --import tsx/esm apps/cli/src/bin.ts web --port 3080 --no-open --trusted-host deepseek-harness.example.com
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

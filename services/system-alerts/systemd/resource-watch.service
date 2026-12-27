@@ -1,0 +1,9 @@
+[Unit]
+Description=Alert when CPU, RAM or NVIDIA GPU stays above its limit
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/resource-watch
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=60

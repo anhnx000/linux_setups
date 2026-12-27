@@ -1,0 +1,43 @@
+# folder
+.vscode
+.DS_Store
+.venv/
+node_modules/
+
+# Claude Code local state
+.claude/
+
+# Binary packages
+cloudflared.deb
+
+# Secrets / local state không được commit (repo này PUBLIC)
+*.env
+*.env.*
+.env
+.env.*
+!*.env.example
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.kdbx
+id_rsa
+id_ed25519
+auth.json
+credentials*.json
+tokens*.json
+cookies*.txt
+*.har
+*.pcap
+*.pcapng
+*.log
+*.sqlite
+*.sqlite3
+services/host-terminal/*.env
+services/code-server/config/
+services/code-server/local/
+services/code-server/workspace/
+
+__pycache__/
+services/portainer/portainer_data/

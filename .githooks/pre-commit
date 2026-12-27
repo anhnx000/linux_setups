@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Chặn commit nếu gitleaks thấy secret trong phần staged.
+# Bật: git config core.hooksPath .githooks
+set -euo pipefail
+
+if ! command -v gitleaks >/dev/null 2>&1; then
+  echo "pre-commit: cần gitleaks để quét secret. Cài theo README rồi commit lại." >&2
+  exit 1
+fi
+exec gitleaks git --pre-commit --staged --redact --no-banner

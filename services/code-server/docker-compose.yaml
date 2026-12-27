@@ -1,0 +1,19 @@
+services:
+  code-server:
+    build:
+      context: .
+    image: code-server-local:4.144.0
+    restart: "no"
+    user: "1000:1000"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./config:/home/coder/.config
+      - ./local:/home/coder/.local
+      - ./workspace:/home/coder/project
+    working_dir: /home/coder/project
+    command: ["--bind-addr", "0.0.0.0:8080", "--auth", "password", "/home/coder/project"]

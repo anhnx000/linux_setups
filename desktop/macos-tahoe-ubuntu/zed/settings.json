@@ -1,0 +1,16 @@
+// Zed: macOS-like fonts. Copy to ~/.config/zed/settings.json (or merge into an existing one).
+{
+  "ui_font_family": "SF Pro Text",
+  "ui_font_size": 14,
+  "buffer_font_family": "SF Mono",
+  "buffer_font_fallbacks": ["Menlo", "DejaVu Sans Mono"],
+  "buffer_font_size": 14,
+  "terminal": {
+    "font_family": "SF Mono"
+  },
+  "theme": {
+    "mode": "system",
+    "light": "One Light",
+    "dark": "One Dark"
+  }
+}

@@ -1,0 +1,18 @@
+// Zed on macOS: copy to ~/.config/zed/settings.json only if it does not exist (or merge).
+// UI uses the system font (SF Pro); code font JetBrains Mono (same as Warp);
+// terminal uses a Nerd Font so Starship/eza icons render.
+{
+  "ui_font_family": ".SystemUIFont",
+  "ui_font_size": 14,
+  "buffer_font_family": "JetBrains Mono",
+  "buffer_font_fallbacks": ["Menlo"],
+  "buffer_font_size": 14,
+  "terminal": {
+    "font_family": "MesloLGS NF"
+  },
+  "theme": {
+    "mode": "system",
+    "light": "One Light",
+    "dark": "One Dark"
+  }
+}
