@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+"""Con trỏ chuột thứ hai trên cùng màn hình X11 (MPX), tách khỏi chuột thật.
+
+Chỉ cần xinput, libXi và libXtst, không cần sudo. Không chạy trên Wayland.
+Cố ý không có lệnh gõ phím: IBus dùng chung bộ đệm cho mọi bàn phím nên chữ hai bên bị trộn.
+"""
+import ctypes as C
+import os
+import re
+import subprocess
+import sys
+import time
+
+NAME = "claude"
+USAGE = """Dùng: claude-mouse <lệnh>
+  up                  tạo con trỏ thứ hai
+  down                gỡ con trỏ thứ hai
+  status              xem trạng thái và vị trí hai con trỏ
+  move X Y            đưa con trỏ thứ hai tới toạ độ màn hình
+  click [1|2|3]       bấm chuột (1 trái, 2 giữa, 3 phải)
+  scroll N            cuộn N nấc, âm là cuộn lên"""
+
+
+def die(msg):
+    sys.exit(f"claude-mouse: {msg}")
+
+
+def xinput(*args, check=True):
+    return subprocess.run(["xinput", *args], check=check, capture_output=True, text=True).stdout
+
+
+def device(name):
+    for line in xinput("list", "--short").splitlines():
+        m = re.search(r"[⎡⎣⎜↳\s]*(.+?)\s+id=(\d+)", line)
+        if m and m.group(1).strip() == name:
+            return int(m.group(2))
+    return None
+
+
+class Display:
+    def __init__(self):
+        self.x, self.xi, self.xt = (C.CDLL(f"lib{n}.so.6") for n in ("X11", "Xi", "Xtst"))
+        x, xi, xt = self.x, self.xi, self.xt
+        L, I, P, D = C.c_ulong, C.c_int, C.c_void_p, C.c_double
+        x.XOpenDisplay.restype, x.XOpenDisplay.argtypes = P, [C.c_char_p]
+        x.XDefaultRootWindow.restype, x.XDefaultRootWindow.argtypes = L, [P]
+        x.XSync.argtypes = [P, I]
+        x.XFree.argtypes = [P]
+        xi.XISetClientPointer.argtypes = [P, L, I]
+        xi.XIQueryVersion.argtypes = [P, C.POINTER(I), C.POINTER(I)]
+        xi.XIQueryPointer.argtypes = [P, I, L, C.POINTER(L), C.POINTER(L)] + [C.POINTER(D)] * 4 + [P, P, P]
+        xt.XTestFakeMotionEvent.argtypes = [P, I, I, I, L]
+        xt.XTestFakeButtonEvent.argtypes = [P, C.c_uint, I, L]
+        self.d = x.XOpenDisplay(None) or die("không mở được DISPLAY")
+        self.root = x.XDefaultRootWindow(self.d)
+        major, minor = I(2), I(3)
+        xi.XIQueryVersion(self.d, C.byref(major), C.byref(minor))
+
+    def use(self, pointer):
+        """XTEST của tiến trình này đi qua con trỏ thứ hai."""
+        self.xi.XISetClientPointer(self.d, 0, pointer)
+        self.sync()
+
+    def sync(self):
+        self.x.XSync(self.d, 0)
+
+    def query(self, pointer):
+        root, child = C.c_ulong(), C.c_ulong()
+        rx, ry, wx, wy = (C.c_double() for _ in range(4))
+        buttons = (C.c_ubyte * 64)()  # XIButtonState, XIModifierState, XIGroupState: đủ chỗ
+        mods, group = (C.c_ubyte * 64)(), (C.c_ubyte * 64)()
+        self.xi.XIQueryPointer(self.d, pointer, self.root, C.byref(root), C.byref(child), C.byref(rx),
+                               C.byref(ry), C.byref(wx), C.byref(wy), buttons, mods, group)
+        mask = C.cast(C.byref(buttons, 8), C.POINTER(C.c_void_p))[0]
+        if mask:
+            self.x.XFree(mask)
+        return int(rx.value), int(ry.value), child.value
+
+    def button(self, n):
+        for press in (1, 0):
+            self.xt.XTestFakeButtonEvent(self.d, n, press, 0)
+            self.sync()
+            time.sleep(0.03)
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(USAGE)
+        return
+    cmd, args = argv[0], argv[1:]
+    if os.environ.get("XDG_SESSION_TYPE") == "wayland":
+        die("chỉ chạy trên X11; ở màn hình đăng nhập chọn 'Ubuntu on Xorg'")
+    pointer = device(f"{NAME} pointer")
+    if cmd == "up":
+        if pointer is None:
+            xinput("create-master", NAME)
+        print("đã có con trỏ thứ hai" if device(f"{NAME} pointer") else die("không tạo được con trỏ"))
+        return
+    if cmd == "down":
+        if pointer is not None:
+            xinput("remove-master", str(pointer))
+        print("đã gỡ con trỏ thứ hai")
+        return
+    if cmd == "status" and pointer is None:
+        print("chưa bật")
+        return
+    if pointer is None:
+        die("chưa bật, chạy 'claude-mouse up' trước")
+    dpy = Display()
+    if cmd == "status":
+        core = device("Virtual core pointer")
+        print("chuột thật: %d,%d" % dpy.query(core)[:2])
+        print("con trỏ thứ hai: %d,%d" % dpy.query(pointer)[:2])
+        return
+    dpy.use(pointer)
+    try:
+        if cmd == "move":
+            px, py = map(int, args)
+            dpy.xt.XTestFakeMotionEvent(dpy.d, -1, px, py, 0)
+        elif cmd == "click":
+            n = int(args[0]) if args else 1
+            if n not in (1, 2, 3):
+                raise ValueError
+            dpy.button(n)
+        elif cmd == "scroll":
+            n = int(args[0])
+            for _ in range(abs(n)):
+                dpy.button(5 if n > 0 else 4)
+        else:
+            die(f"không có lệnh {cmd}\n{USAGE}")
+    except (ValueError, IndexError):
+        die(f"sai tham số cho '{cmd}'\n{USAGE}")
+    dpy.sync()
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
